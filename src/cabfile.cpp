@@ -224,6 +224,7 @@ struct FdiContext
     std::string error;
     int curFd = -1;
     std::string curPath;
+    fsu::TempDir scratch;
     CabResult result;
 
     INT_PTR copyFile(PFDINOTIFICATION p);
@@ -323,7 +324,7 @@ INT_PTR FdiContext::copyFile(PFDINOTIFICATION p)
             ++result.skipped;
             return 0;
         }
-        fsu::clearReadOnly(out);
+
     }
 
     std::string dir = fsu::dirName(out);
@@ -332,7 +333,12 @@ INT_PTR FdiContext::copyFile(PFDINOTIFICATION p)
         error = "Не удалось создать директорию " + dir + "\n" + fsu::lastErrorText();
         return -1;
     }
-    int fd = _wopen(fsu::sysPath(out).c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,
+    if (!scratch.create(dir))
+    {
+        error = "Не удалось создать временную директорию для " + out + "\n" + fsu::lastErrorText();
+        return -1;
+    }
+    int fd = _wopen(fsu::sysPath(fsu::joinPath(scratch.path, "data")).c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,
                     _S_IREAD | _S_IWRITE);
     if (fd == -1)
     {
@@ -348,8 +354,14 @@ INT_PTR FdiContext::closeFile(PFDINOTIFICATION p)
 {
     if (p->hf != kNullSink)
     {
-        _close((int) p->hf);
+        int closed = _close((int) p->hf);
         curFd = -1;
+        if (closed != 0 || !fsu::moveReplace(fsu::joinPath(scratch.path, "data"), curPath))
+        {
+            error = "Не удалось записать файл " + curPath + "\n" + fsu::lastErrorText();
+            return FALSE;
+        }
+        scratch.reset();
         applyFileInfo(curPath, p->date, p->time, p->attribs);
         curPath.clear();
     }
@@ -451,10 +463,7 @@ bool runFdi(const std::string &cabPath, FdiContext &c, std::string &err, CabResu
 
     // Недописанный файл после ошибки или отмены не оставляется.
     if (c.curFd != -1)
-    {
         _close(c.curFd);
-        fsu::removeFile(c.curPath);
-    }
     if (result)
         *result = c.result;
     if (c.cancelled)
@@ -489,9 +498,19 @@ struct FciContext
 FNFCIALLOC(fciAlloc) { return malloc(cb); }
 FNFCIFREE(fciFree) { free(memory); }
 
+// При многотомной записи FCI получает только имена томов. Его собственные
+// рабочие файлы по-прежнему передаются с полными путями.
+std::string fciDiskPath(const char *path, const FciContext &c)
+{
+    if (!c.volDir.empty() && !strpbrk(path, "\\/:"))
+        return fsu::joinPath(c.volDir, path);
+    return path;
+}
+
 FNFCIOPEN(fciOpen)
 {
-    INT_PTR h = openFile(pszFile, oflag, pmode);
+    const auto &c = *static_cast<FciContext *>(pv);
+    INT_PTR h = openFile(fciDiskPath(pszFile, c).c_str(), oflag, pmode);
     if (h == -1)
         *err = errno;
     return h;
@@ -531,7 +550,8 @@ FNFCISEEK(fciSeek)
 
 FNFCIDELETE(fciDelete)
 {
-    int r = _wremove(fsu::widen(pszFile).c_str());
+    const auto &c = *static_cast<FciContext *>(pv);
+    int r = _wremove(fsu::sysPath(fciDiskPath(pszFile, c)).c_str());
     if (r != 0)
         *err = errno;
     return r;
@@ -883,6 +903,58 @@ bool cabTest(const std::string &cabPath, CabProgress *progress, std::string &err
     return runFdi(cabPath, c, err, result);
 }
 
+// Все тома готовы до публикации. При ошибке возвращаем прежние файлы.
+static bool publishVolumes(fsu::TempDir &scratch, const std::string &first,
+                           const std::string &cabPath, const std::vector<std::string> &volumes,
+                           std::string &err)
+{
+    std::vector<std::string> staged = volumes;
+    staged.push_back(first);
+    const std::string destDir = fsu::dirName(cabPath);
+    fsu::TempDir backupDir;
+    if (!backupDir.create(scratch.path))
+    {
+        err = fsu::lastErrorText();
+        return false;
+    }
+    std::vector<std::pair<std::string, std::string>> backups;
+    std::vector<std::string> installed;
+    for (const std::string &source : staged)
+    {
+        std::string dest = source == first ? cabPath : fsu::joinPath(destDir, fsu::baseName(source));
+        if (fsu::fileExists(dest))
+        {
+            std::string backup = fsu::joinPath(backupDir.path, std::to_string(backups.size()));
+            if (!fsu::renamePath(dest, backup, err))
+                break;
+            backups.emplace_back(backup, dest);
+        }
+        if (!fsu::renamePath(source, dest, err))
+            break;
+        installed.push_back(dest);
+    }
+    if (installed.size() == staged.size())
+        return true;
+
+    bool restored = true;
+    for (const std::string &dest : installed)
+        if (!fsu::removeFile(dest))
+            restored = false;
+    for (auto it = backups.rbegin(); it != backups.rend(); ++it)
+    {
+        std::string restoreError;
+        if (!fsu::renamePath(it->first, it->second, restoreError))
+            restored = false;
+    }
+    if (!restored)
+    {
+        err += "\nНе удалось полностью восстановить тома. Временная директория: " + scratch.path;
+        backupDir.keep();
+        scratch.keep();
+    }
+    return false;
+}
+
 bool cabCreate(const std::string &cabPath, const std::vector<CabSource> &filesIn,
                CompressionSpec comp, CabProgress *progress, std::string &err,
                const std::string &prefix, uint64_t volumeSize)
@@ -931,12 +1003,19 @@ bool cabCreate(const std::string &cabPath, const std::vector<CabSource> &filesIn
         c.total += size;
     }
 
-    // Архив пишется во временный файл рядом с целевым и подменяет его только при успехе.
-    // Имя первого тома записывается в заголовки следующих, поэтому первый том
-    // многотомного архива (не самораспаковывающегося) сразу пишется под своим именем.
     bool multi = volumeSize > 0;
-    std::string tmpPath = multi && prefix.empty() ? cabPath : cabPath + ".tmp~";
-    std::string dir = fsu::withSlash(fsu::dirName(tmpPath));
+    fsu::TempDir scratch;
+    if (multi && !scratch.create(fsu::dirName(cabPath)))
+    {
+        err = "Не удалось создать временную директорию для томов\n" + fsu::lastErrorText();
+        return false;
+    }
+    // Имя первого тома записывается в заголовки следующих.
+    std::string tmpPath = multi ? fsu::joinPath(scratch.path, fsu::baseName(cabPath))
+                                : cabPath + ".tmp~";
+    if (multi && !prefix.empty())
+        tmpPath += ".tmp~";
+    std::string dir = multi ? std::string() : fsu::withSlash(fsu::dirName(tmpPath));
     std::string name = fsu::baseName(tmpPath);
     if (dir.size() >= CB_MAX_CAB_PATH || name.size() >= CB_MAX_CABINET_NAME)
     {
@@ -954,7 +1033,7 @@ bool cabCreate(const std::string &cabPath, const std::vector<CabSource> &filesIn
     if (multi)
     {
         c.volStem = fsu::stripExt(fsu::baseName(cabPath));
-        c.volDir = fsu::dirName(cabPath);
+        c.volDir = scratch.path;
         c.volSize = (ULONG) std::min(volumeSize, kMaxVolume);
     }
 
@@ -1015,12 +1094,12 @@ bool cabCreate(const std::string &cabPath, const std::vector<CabSource> &filesIn
             fsu::removeFile(v);
         return false;
     }
-    if (tmpPath == cabPath)
-        return true;
+
     if (!prefix.empty())
     {
         // Самораспаковывающийся архив: программа-распаковщик, за ней CAB.
-        std::string sfxPath = cabPath + ".sfx~";
+        std::string sfxPath = multi ? fsu::joinPath(scratch.path, fsu::baseName(cabPath))
+                                    : cabPath + ".sfx~";
         FILE *in = _wfopen(fsu::sysPath(tmpPath).c_str(), L"rb");
         FILE *out = _wfopen(fsu::sysPath(sfxPath).c_str(), L"wb");
         bool written = in && out && fwrite(prefix.data(), 1, prefix.size(), out) == prefix.size() &&
@@ -1040,6 +1119,8 @@ bool cabCreate(const std::string &cabPath, const std::vector<CabSource> &filesIn
         }
         tmpPath = sfxPath;
     }
+    if (multi)
+        return publishVolumes(scratch, tmpPath, cabPath, c.volumes, err);
     if (!fsu::moveReplace(tmpPath, cabPath))
     {
         err = "Не удалось записать архив " + cabPath + "\n" + fsu::lastErrorText();

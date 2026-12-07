@@ -1,5 +1,6 @@
 // Стандартные заголовки подключаются до заголовков библиотек архивов.
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -124,6 +125,22 @@ enum class Target { Write, Skip, Stop };
 
 // Проверка места назначения: директория с тем же именем, существующий файл
 // (по режиму перезаписи), создание директорий.
+bool finishTarget(ExtractJob &j, const std::string &staged, const std::string &out)
+{
+    if (fsu::moveReplace(staged, out))
+        return true;
+    j.error = "Не удалось заменить файл " + out + "\n" + fsu::lastErrorText();
+    return false;
+}
+
+std::string stageTarget(ExtractJob &j, fsu::TempDir &scratch, const std::string &out)
+{
+    if (scratch.create(fsu::dirName(out)))
+        return fsu::joinPath(scratch.path, fsu::baseName(out));
+    j.error = "Не удалось создать временную директорию для " + out + "\n" + fsu::lastErrorText();
+    return {};
+}
+
 Target prepareTarget(ExtractJob &j, const std::string &out, uint64_t size)
 {
     if (fsu::dirExists(out))
@@ -151,7 +168,7 @@ Target prepareTarget(ExtractJob &j, const std::string &out, uint64_t size)
             ++j.result.skipped;
             return Target::Skip;
         }
-        fsu::clearReadOnly(out);
+
     }
     std::string dir = fsu::dirName(out);
     if (!fsu::makeDirs(dir))
@@ -358,6 +375,8 @@ bool zipExtract(ExtractJob &j)
         }
 
         uint64_t size = (uint64_t) fi->uncompressed_size;
+        fsu::TempDir scratch;
+        std::string staged;
         ZipSink sink;
         sink.job = &j;
         std::string out;
@@ -369,7 +388,10 @@ bool zipExtract(ExtractJob &j)
                 return false;
             if (t == Target::Skip)
                 continue;
-            sink.fd = _wopen(fsu::sysPath(out).c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,
+            staged = stageTarget(j, scratch, out);
+            if (staged.empty())
+                return false;
+            sink.fd = _wopen(fsu::sysPath(staged).c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,
                              _S_IREAD | _S_IWRITE);
             if (sink.fd == -1)
             {
@@ -412,17 +434,19 @@ bool zipExtract(ExtractJob &j)
             j.done = startDone;
             if (sink.fd != -1)
             {
-                _chsize_s(sink.fd, 0);
-                _lseeki64(sink.fd, 0, SEEK_SET);
+                if (_chsize_s(sink.fd, 0) != 0 || _lseeki64(sink.fd, 0, SEEK_SET) != 0)
+                {
+                    sr = MZ_WRITE_ERROR;
+                    break;
+                }
             }
         }
 
-        if (sink.fd != -1)
-            _close(sink.fd);
+        if (sink.fd != -1 && _close(sink.fd) != 0 && sr == MZ_OK)
+            sr = MZ_WRITE_ERROR;
         if (j.cancelled || sr != MZ_OK)
         {
-            if (!out.empty())
-                fsu::removeFile(out);
+
             if (!j.cancelled)
                 j.error = name + ": " + zipErrorText(sr, fi);
             return false;
@@ -430,6 +454,8 @@ bool zipExtract(ExtractJob &j)
         if (!out.empty())
         {
             uint16_t date, time;
+            if (!finishTarget(j, staged, out))
+                return false;
             toDos(fi->modified_date, date, time);
             applyFileInfo(out, date, time, zipAttribs(fi));
         }
@@ -672,6 +698,8 @@ bool rarExtract(ExtractJob &j)
         std::string name = rarName(*hd);
         int op = RAR_SKIP;
         std::wstring out;
+        fsu::TempDir scratch;
+        std::string staged;
         std::string outPath;
         if (hd->Flags & RHDF_DIRECTORY)
         {
@@ -697,21 +725,25 @@ bool rarExtract(ExtractJob &j)
                 if (t == Target::Write)
                 {
                     op = RAR_EXTRACT;
-                    out = fsu::widen(outPath);
+                    staged = stageTarget(j, scratch, outPath);
+                    if (staged.empty())
+                        return false;
+                    out = fsu::sysPath(staged);
                 }
             }
         }
         int pr = RARProcessFileW(a.h, op, nullptr, out.empty() ? nullptr : &out[0]);
         if (pr != ERAR_SUCCESS)
         {
-            if (!outPath.empty() && op == RAR_EXTRACT)
-                fsu::removeFile(outPath);
+
             if (pr == ERAR_BAD_PASSWORD || (pr == ERAR_BAD_DATA && c.passwordAsked))
                 forgetPassword(j.path);
             if (!j.cancelled)
                 j.error = name + ": " + rarErrorText(pr, c);
             return false;
         }
+        if (op == RAR_EXTRACT && !finishTarget(j, staged, outPath))
+            return false;
         if (op != RAR_SKIP)
             ++j.result.files;
     }
@@ -731,6 +763,131 @@ uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (ui
 // GZ, TAR, TAR.GZ (zlib и собственный разбор tar)
 // ---------------------------------------------------------------------------
 
+// Первая часть задаёт имя потока, остальные части идут в числовом порядке.
+bool isSplitTarFirst(const std::string &path)
+{
+    if (fsu::upper(fsu::extension(path)) != "PART1")
+        return false;
+    std::string name = fsu::stripExt(path);
+    std::string ext = fsu::upper(fsu::extension(name));
+    return ext == "TGZ" || (ext == "GZ" && fsu::upper(fsu::extension(fsu::stripExt(name))) == "TAR");
+}
+
+class SplitGzip
+{
+public:
+    explicit SplitGzip(const std::string &path) : prefix(fsu::stripExt(path) + ".part")
+    {
+        initialized = inflateInit2(&stream, MAX_WBITS + 16) == Z_OK;
+        if (initialized)
+            openPart(path);
+    }
+
+    ~SplitGzip()
+    {
+        if (file)
+            fclose(file);
+        if (initialized)
+            inflateEnd(&stream);
+    }
+
+    bool isOpen() const { return file != nullptr; }
+    int volumes() const { return part; }
+    uint64_t size() const { return bytes; }
+    const std::string &error() const { return message; }
+
+    int read(void *out, unsigned count)
+    {
+        stream.next_out = static_cast<Bytef *>(out);
+        stream.avail_out = count;
+        while (stream.avail_out && !finished)
+        {
+            if (memberEnded)
+            {
+                if (stream.avail_in == 0 && !fill())
+                {
+                    if (!missingPart)
+                        return -1;
+                    finished = true;
+                    break;
+                }
+                if (inflateReset(&stream) != Z_OK)
+                {
+                    message = "Не удалось начать следующий блок gzip";
+                    return -1;
+                }
+                memberEnded = false;
+            }
+            int status = inflate(&stream, Z_NO_FLUSH);
+            if (status == Z_STREAM_END)
+                memberEnded = true;
+            else if (status == Z_BUF_ERROR && stream.avail_in == 0)
+            {
+                if (!fill())
+                    return -1;
+            }
+            else if (status != Z_OK)
+            {
+                message = "Ошибка распаковки gzip: ";
+                message += stream.msg ? stream.msg : "повреждённый поток";
+                return -1;
+            }
+        }
+        return static_cast<int>(count - stream.avail_out);
+    }
+
+private:
+    void openPart(const std::string &path)
+    {
+        file = _wfopen(fsu::sysPath(path).c_str(), L"rb");
+        if (file)
+        {
+            ++part;
+            bytes += fsu::fileSize(path);
+        }
+        else
+        {
+            missingPart = errno == ENOENT;
+            message = "Не удалось открыть том " + path;
+        }
+    }
+
+    bool fill()
+    {
+        for (;;)
+        {
+            size_t count = fread(buffer, 1, sizeof(buffer), file);
+            if (count)
+            {
+                stream.next_in = buffer;
+                stream.avail_in = static_cast<uInt>(count);
+                return true;
+            }
+            if (ferror(file))
+            {
+                message = "Ошибка чтения тома " + std::to_string(part);
+                return false;
+            }
+            fclose(file);
+            openPart(prefix + std::to_string(part + 1));
+            if (!file)
+                return false;
+        }
+    }
+
+    std::string prefix;
+    std::string message;
+    z_stream stream = {};
+    FILE *file = nullptr;
+    int part = 0;
+    uint64_t bytes = 0;
+    bool initialized = false;
+    bool finished = false;
+    bool memberEnded = false;
+    bool missingPart = false;
+    Bytef buffer[64 * 1024];
+};
+
 // Последовательное чтение: обычный файл (tar) или распаковка gzip (gz, tar.gz).
 class Source
 {
@@ -738,7 +895,9 @@ public:
     Source(const std::string &path, bool gzip) : gzip(gzip)
     {
         std::wstring w = fsu::sysPath(path);
-        if (gzip)
+        if (gzip && isSplitTarFirst(path))
+            split = std::make_unique<SplitGzip>(path);
+        else if (gzip)
             gz = gzopen_w(w.c_str(), "rb");
         else
             file = _wfopen(w.c_str(), L"rb");
@@ -752,7 +911,30 @@ public:
             fclose(file);
     }
 
-    bool isOpen() const { return gz || file; }
+    bool isOpen() const { return split ? split->isOpen() : gz || file; }
+
+    bool isSplit() const { return split != nullptr; }
+
+    bool finishSplit()
+    {
+        if (!split)
+            return true;
+        char buffer[8192];
+        int got;
+        do
+            got = split->read(buffer, sizeof(buffer));
+        while (got > 0);
+        return got == 0;
+    }
+
+    void setSplitInfo(CabInfo &info) const
+    {
+        if (split)
+        {
+            info.volumes = split->volumes();
+            info.fileSize = split->size();
+        }
+    }
 
     // Читает до n байт; меньше — только в конце данных. -1 — ошибка.
     int64_t read(void *buf, size_t n)
@@ -764,7 +946,8 @@ public:
             int got;
             if (gzip)
             {
-                got = gzread(gz, static_cast<char *>(buf) + total, chunk);
+                void *out = static_cast<char *>(buf) + total;
+                got = split ? split->read(out, chunk) : gzread(gz, out, chunk);
                 if (got < 0)
                     return -1;
             }
@@ -784,6 +967,8 @@ public:
     // Текст ошибки распаковки gzip (повреждённые данные, неверная контрольная сумма).
     std::string error()
     {
+        if (split)
+            return split->error();
         int code = Z_OK;
         const char *msg = gz ? gzerror(gz, &code) : nullptr;
         if (gz && code != Z_OK && code != Z_BUF_ERROR)
@@ -793,6 +978,7 @@ public:
 
 private:
     bool gzip;
+    std::unique_ptr<SplitGzip> split;
     gzFile gz = nullptr;
     FILE *file = nullptr;
 };
@@ -919,6 +1105,11 @@ public:
         {
             int64_t got = src.read(h.data(), kTarBlock);
             if (got < 0)
+            {
+                err = src.error();
+                return false;
+            }
+            if (got == 0 && src.isSplit())
             {
                 err = src.error();
                 return false;
@@ -1120,7 +1311,13 @@ bool tarRead(const std::string &path, bool gzip, CabInfo &info, std::string &err
         ++index;
         return 0;
     }, err);
+    if (ok && !src.finishSplit())
+    {
+        err = src.error();
+        return false;
+    }
     info.method = gzip ? "gzip" : "Без сжатия";
+    src.setSplitInfo(info);
     return ok;
 }
 
@@ -1151,7 +1348,8 @@ bool writeTarget(ExtractJob &j, const std::string &name, uint64_t size, time_t m
         j.cancelled = true;
         return false;
     }
-    std::string out;
+    fsu::TempDir scratch;
+    std::string staged, out;
     int fd = -1;
     if (!j.test)
     {
@@ -1161,7 +1359,10 @@ bool writeTarget(ExtractJob &j, const std::string &name, uint64_t size, time_t m
             return false;
         if (t == Target::Skip)
             return true;
-        fd = _wopen(fsu::sysPath(out).c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,
+        staged = stageTarget(j, scratch, out);
+        if (staged.empty())
+            return false;
+        fd = _wopen(fsu::sysPath(staged).c_str(), _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,
                     _S_IREAD | _S_IWRITE);
         if (fd == -1)
         {
@@ -1195,17 +1396,18 @@ bool writeTarget(ExtractJob &j, const std::string &name, uint64_t size, time_t m
             break;
         }
     }
-    if (fd != -1)
-        _close(fd);
-    if (!ok)
+    if (fd != -1 && _close(fd) != 0 && ok)
     {
-        if (!out.empty())
-            fsu::removeFile(out);
-        return false;
+        j.error = "Ошибка закрытия файла " + out + "\n" + fsu::lastErrorText();
+        ok = false;
     }
+    if (!ok)
+        return false;
     if (!out.empty())
     {
         uint16_t date, time;
+        if (!finishTarget(j, staged, out))
+            return false;
         toDos(mtime, date, time);
         applyFileInfo(out, date, time, 0);
     }
@@ -1249,6 +1451,11 @@ bool tarExtract(ExtractJob &j, bool gzip)
         }
         return 0;
     }, err);
+    if (ok && !src.finishSplit())
+    {
+        err = src.error();
+        ok = false;
+    }
     if (!ok && j.error.empty() && !j.cancelled)
         j.error = err;
     return ok;
@@ -1300,7 +1507,7 @@ const size_t kSfxScan = 0x400000;
 
 bool readAt(const std::string &path, uint64_t pos, std::vector<uint8_t> &buf, size_t max)
 {
-    FILE *f = _wfopen(fsu::widen(path).c_str(), L"rb");
+    FILE *f = _wfopen(fsu::sysPath(path).c_str(), L"rb");
     if (!f)
         return false;
     buf.resize(max);
@@ -1805,7 +2012,7 @@ ArchiveFormat archiveFormat(const std::string &path, bool sfx)
     size_t n = fread(sig, 1, sizeof(sig), f);
     fclose(f);
     if (n >= 3 && sig[0] == 0x1F && sig[1] == 0x8B && sig[2] == 8)
-        return gzContainsTar(path) ? ArchiveFormat::TarGz : ArchiveFormat::Gz;
+        return isSplitTarFirst(path) || gzContainsTar(path) ? ArchiveFormat::TarGz : ArchiveFormat::Gz;
     // tar: подпись ustar в заголовке либо, для старого формата без подписи,
     // верная контрольная сумма первого заголовка у файла .tar.
     if (n == kTarBlock && !tarZeroBlock(sig) && tarChecksumOk(sig) &&
@@ -1845,13 +2052,13 @@ const char *formatName(ArchiveFormat format)
 bool hasArchiveExtension(const std::string &name)
 {
     std::string ext = fsu::upper(fsu::extension(name));
-    return ext == "CAB" || ext == "ZIP" || ext == "RAR" || ext == "GZ" || ext == "TGZ" || ext == "TAR" ||
+    return isSplitTarFirst(name) || ext == "CAB" || ext == "ZIP" || ext == "RAR" || ext == "GZ" || ext == "TGZ" || ext == "TAR" ||
            ext == "7Z";
 }
 
 std::string archiveStem(const std::string &name)
 {
-    std::string base = fsu::baseName(name);
+    std::string base = fsu::baseName(isSplitTarFirst(name) ? fsu::stripExt(name) : name);
     std::string ext = fsu::upper(fsu::extension(base));
     std::string stem = fsu::stripExt(base);
     // «.tar.gz» снимается целиком.
@@ -1885,7 +2092,8 @@ bool archRead(const std::string &path, CabInfo &info, std::string &err)
                     : tarRead(path, format == ArchiveFormat::TarGz, info, err);
             if (!ok)
                 return false;
-            info.fileSize = fsu::fileSize(path);
+            if (!isSplitTarFirst(path) || format != ArchiveFormat::TarGz)
+                info.fileSize = fsu::fileSize(path);
             break;
         }
         default:

@@ -151,14 +151,15 @@ std::string propertiesText(const CabInfo &i, const std::string &display)
         t += "Распаковщик:      " + formatNumber(i.offset) + " байт (самораспаковывающийся архив)\n";
     t += "Степень сжатия:   " + formatRatio(i.fileSize - i.offset, i.totalSize) + "\n";
     t += "Метод сжатия:     " + i.method;
-    if (i.format != ArchiveFormat::Cab)
-        return t;
-    t += "\nБлоков (папок):   " + formatNumber(i.folders) + "\n";
-    t += "Набор:            ID " + std::to_string(i.setID) + ", том " + std::to_string(i.iCabinet + 1);
-    if (i.hasPrev)
-        t += "\nПредыдущий том:   " + i.prevCab;
-    if (i.hasNext)
-        t += "\nСледующий том:    " + i.nextCab;
+    if (i.format == ArchiveFormat::Cab)
+    {
+        t += "\nБлоков (папок):   " + formatNumber(i.folders) + "\n";
+        t += "Набор:            ID " + std::to_string(i.setID) + ", том " + std::to_string(i.iCabinet + 1);
+        if (i.hasPrev)
+            t += "\nПредыдущий том:   " + i.prevCab;
+        if (i.hasNext)
+            t += "\nСледующий том:    " + i.nextCab;
+    }
     if (i.volumes > 1)
         t += "\nПрочитано томов:  " + std::to_string(i.volumes) + " (размер и файлы — по всем)";
     if (!i.missingVolume.empty())
