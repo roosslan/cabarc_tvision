@@ -111,6 +111,11 @@ struct CancelProgress : CabProgress
     bool onFile(const std::string &) override { return ++n < 2; }
 };
 
+struct CancelOnBytes : CabProgress
+{
+    bool onBytes(uint64_t, uint64_t) override { return false; }
+};
+
 const std::string kBinary("\x00\x01\x02\xff", 4);
 
 void testFormat()
@@ -236,6 +241,12 @@ void testExtractModes(const std::string &root)
           res.skipped == 1 && readFile(fsu::joinPath(flat, "data.bin")) == "local",
           "без перезаписи существующий файл не тронут");
 
+    CancelOnBytes cancelWrite;
+    check(!cabExtract(cab, flat, {"src\\sub\\Вложенный\\data.bin"}, false,
+                      Overwrite::Always, &cancelWrite, err) &&
+          err == kCabCancelled && readFile(fsu::joinPath(flat, "data.bin")) == "local",
+          "отмена перезаписи CAB сохраняет целевой файл");
+
     std::string based = fsu::joinPath(root, "based");
     check(cabExtract(cab, based, {"src\\sub\\Вложенный\\data.bin"}, true, Overwrite::Always, nullptr, err,
                      &res, "src\\sub") &&
@@ -320,6 +331,20 @@ void testVolumes(const std::string &root, const std::vector<CabSource> &sources,
     while (fsu::fileExists(cabVolumeName(cab, count + 1)))
         ++count;
     check(count >= 5, "создано томов: " + std::to_string(count));
+    std::string firstBefore = readFile(cab);
+    std::string secondBefore = readFile(cabVolumeName(cab, 2));
+    CancelProgress cancelCreate;
+    check(!cabCreate(cab, sources, none, &cancelCreate, err, {}, volume) &&
+          err == kCabCancelled && readFile(cab) == firstBefore &&
+          readFile(cabVolumeName(cab, 2)) == secondBefore,
+          "отмена пересоздания сохраняет прежние тома");
+    std::string blocked = fsu::joinPath(dir, "blocked.cab");
+    std::string blockedSecond = cabVolumeName(blocked, 2);
+    writeFile(blockedSecond, "local");
+    check(fsu::makeDirs(blocked) &&
+          !cabCreate(blocked, sources, none, nullptr, err, {}, volume) &&
+          readFile(blockedSecond) == "local" && !fsu::fileExists(cabVolumeName(blocked, 3)),
+          "ошибка публикации восстанавливает прежние тома");
     bool sizesOk = fsu::fileSize(cab) <= volume;
     for (int n = 2; n <= count; ++n)
         sizesOk = sizesOk && fsu::fileSize(cabVolumeName(cab, n)) <= volume;
@@ -527,6 +552,11 @@ void testZip(const std::string &root, const std::string &big)
     check(!archExtract(zip, fsu::joinPath(dir, "cancel"), {}, true, Overwrite::Always, &cp, err) &&
           err == kCabCancelled,
           "отмена распаковки");
+
+    CancelOnBytes cancelWrite;
+    check(!archExtract(zip, out, {"readme.txt"}, true, Overwrite::Always, &cancelWrite, err) &&
+          err == kCabCancelled && readFile(fsu::joinPath(out, "readme.txt")) == "local",
+          "отмена перезаписи ZIP сохраняет целевой файл");
 
     // Пароли: PKWARE и WinZip AES; сначала неверный пароль, затем верный.
     struct { const char *file; bool aes; } enc[] = {{"pkware.zip", false}, {"aes.zip", true}};
@@ -828,6 +858,36 @@ void testTarGz(const std::string &root, const std::string &big)
         ok = archExtract(tgz, o, {}, true, Overwrite::Always, nullptr, err, &res);
         check(ok && readFile(fsu::joinPath(o, "sub\\big.log")) == big, std::string(name) + ": распаковка " + err);
     }
+
+    std::string member1 = fsu::joinPath(dir, "member1.gz");
+    std::string member2 = fsu::joinPath(dir, "member2.gz");
+    check(gzipFile(member1, tarData.substr(0, 512)) && gzipFile(member2, tarData.substr(512)),
+          "созданы независимые блоки gzip одного TAR");
+    std::string compressed = readFile(member1) + readFile(member2);
+    std::string first = fsu::joinPath(dir, "split.tgz.part1");
+    std::string second = fsu::joinPath(dir, "split.tgz.part2");
+    std::string third = fsu::joinPath(dir, "split.tgz.part3");
+    size_t splitAt = compressed.size() / 2;
+    writeFile(first, compressed.substr(0, 17));
+    writeFile(second, compressed.substr(17, splitAt - 17));
+    writeFile(third, compressed.substr(splitAt));
+    check(hasArchiveExtension(first) && !hasArchiveExtension(second) &&
+          archiveStem(first) == "split" && archiveFormat(first) == ArchiveFormat::TarGz,
+          "распознаётся первая часть разрезанного TAR.GZ");
+    ok = archRead(first, info, err);
+    check(ok && info.entries.size() == 7 && info.volumes == 3 && info.fileSize == compressed.size(),
+          "список и размер по всем частям TAR.GZ");
+    std::string splitOut = fsu::joinPath(dir, "split-out");
+    ok = archExtract(first, splitOut, {}, true, Overwrite::Always, nullptr, err, &res);
+    check(ok && res.files == 7 && readFile(fsu::joinPath(splitOut, "sub\\big.log")) == big,
+          "распаковка разрезанного TAR.GZ");
+    std::string damaged = compressed.substr(splitAt);
+    damaged.back() ^= 1;
+    writeFile(third, damaged);
+    check(!archTest(first, nullptr, err), "повреждение конца gzip обнаруживается в последней части");
+    fsu::removeFile(second);
+    check(!archRead(first, info, err) && err.find(second) != std::string::npos,
+          "пропущенная часть TAR.GZ указана в ошибке");
 
     // Отдельный файл в gzip.
     std::string gz = fsu::joinPath(dir, "big.log.gz");

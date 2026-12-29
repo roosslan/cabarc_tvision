@@ -1,4 +1,4 @@
-# Alt+E открывает окно «Извлечь файлы»; в «О программе» — версия 2.3.
+# Alt+E открывает окно «Извлечь файлы»; в «О программе» — версия из ресурса EXE.
 #copy {DATA}\test.cab | {WORK}\panel\p.cab
 size 100 30
 run "{CABINE}" "{WORK}\panel\p.cab"
@@ -10,7 +10,7 @@ wait 300
 key Alt+Y
 key End
 key Enter
-waitfor 3000 Cabine 2.3
+waitfor 3000 Cabine {VERSION}
 key Enter
 key Alt+X
 exit 3000

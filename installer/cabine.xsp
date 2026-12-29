@@ -5,7 +5,7 @@ SifVersion = 1
 
 [Product]
 Name = Cabine
-Version = 2.3
+Version = 2.5
 Publisher = roosslan
 ProductCode = {4BBAC70E-9A92-4C27-A021-2FF92073F06B}
 InstallDir = %LOCALAPPDATA%\Programs\Cabine

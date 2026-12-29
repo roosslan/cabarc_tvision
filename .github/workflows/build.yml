@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     name: Windows x64 - build, test, package
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -56,6 +56,18 @@ jobs:
         with:
           name: test-logs
           path: build/Testing/Temporary/
+
+      - name: Save UI diagnostics
+        if: failure() && env.CABINE_UI_LOG_DIR != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-diagnostics
+          if-no-files-found: warn
+          path: |
+            ${{ env.CABINE_UI_LOG_DIR }}/*.scn
+            ${{ env.CABINE_UI_LOG_DIR }}/*.log
+            ${{ env.CABINE_UI_LOG_DIR }}/*.raw
+            ${{ env.CABINE_UI_LOG_DIR }}/*.txt
 
       - name: Build and verify portable CAB
         id: package

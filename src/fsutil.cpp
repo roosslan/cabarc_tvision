@@ -155,11 +155,19 @@ bool removeTree(const std::string &path)
 
 bool moveReplace(const std::string &from, const std::string &to)
 {
-    if (fileExists(to))
-        clearReadOnly(to);
-    return MoveFileExW(sysPath(from).c_str(), sysPath(to).c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED |
-                       MOVEFILE_WRITE_THROUGH) != FALSE;
+    const std::wstring target = sysPath(to);
+    DWORD attrs = GetFileAttributesW(target.c_str());
+    bool changed = attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                   (attrs & FILE_ATTRIBUTE_READONLY) &&
+                   SetFileAttributesW(target.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    if (MoveFileExW(sysPath(from).c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DWORD error = GetLastError();
+    if (changed)
+        SetFileAttributesW(target.c_str(), attrs);
+    SetLastError(error);
+    return false;
 }
 
 void clearReadOnly(const std::string &path)
@@ -313,13 +321,17 @@ std::string safeRelPath(const std::string &name)
     return result.empty() ? std::string("_") : result;
 }
 
-std::string makeTempDir()
+std::string makeTempDir(const std::string &parent)
 {
-    wchar_t tmp[MAX_PATH + 1];
-    DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
-    if (n == 0 || n > MAX_PATH)
-        return {};
-    std::string base = narrow(tmp);
+    std::string base = parent;
+    if (base.empty())
+    {
+        wchar_t tmp[MAX_PATH + 1];
+        DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
+        if (n == 0 || n > MAX_PATH)
+            return {};
+        base = narrow(tmp);
+    }
     for (unsigned i = 0; i < 1000; ++i)
     {
         char suffix[64];
@@ -332,6 +344,22 @@ std::string makeTempDir()
             break;
     }
     return {};
+}
+
+bool TempDir::create(const std::string &parent)
+{
+    reset();
+    path = makeTempDir(parent.empty() ? "." : parent);
+    return !path.empty();
+}
+
+void TempDir::reset()
+{
+    if (!path.empty())
+    {
+        removeTree(path);
+        path.clear();
+    }
 }
 
 std::string lastErrorText()

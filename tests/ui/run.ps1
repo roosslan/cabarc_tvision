@@ -36,6 +36,9 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("cabine-ui-" + [Guid]::NewGuid().T
 New-Item -ItemType Directory $work | Out-Null
 $env:CABINE_SETTINGS_DIR = Join-Path $work 'settings'
 $env:CABINE_UI_WORK = $work
+if ($env:GITHUB_ENV) {
+    Add-Content -LiteralPath $env:GITHUB_ENV -Value "CABINE_UI_LOG_DIR=$work" -Encoding UTF8
+}
 # Редактор по F4: вместо vim — заменитель, дописывающий строку в файл.
 $fakevim = Join-Path $bin 'cabine-fakevim.exe'
 if (Test-Path $fakevim) {
@@ -47,6 +50,7 @@ if (Test-Path $fakevim) {
 $vars = @{
     '{CABINE}' = $cabine; '{SFX}' = $sfx; '{WORK}' = $work
     '{DATA}' = (Join-Path $root 'data'); '{TESTDATA}' = (Join-Path (Split-Path $root) 'data')
+    '{VERSION}' = (Get-Item -LiteralPath $cabine).VersionInfo.ProductVersion
 }
 
 function Expand([string]$s) {

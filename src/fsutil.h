@@ -45,7 +45,21 @@ std::string withSlash(const std::string &dir);
 // Приводит имя из архива к безопасному относительному пути:
 // убирает диск, ведущие разделители, компоненты "." и "..".
 std::string safeRelPath(const std::string &name);
-std::string makeTempDir();
+std::string makeTempDir(const std::string &parent = {});
+
+class TempDir
+{
+public:
+    TempDir() = default;
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+    ~TempDir() { reset(); }
+
+    bool create(const std::string &parent);
+    void reset();
+    void keep() { path.clear(); }
+    std::string path;
+};
 std::string lastErrorText();
 
 // Сравнение имени с масками вида "*.txt;*.doc" без учёта регистра.
